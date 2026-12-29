@@ -97,7 +97,7 @@ void FreeString(char *ptr);
 | 接口 | 行为 |
 | --- | --- |
 | `SSHLogin(host, port, username, password)` / `Disconnect()` | 建立或关闭单个全局连接，端口传字符串 |
-| `SftpList(path)` | 返回目录项 JSON 数组，字段为 `name`、`type`，文件另有 `size` |
+| `SftpList(path)` | 返回目录项 JSON 数组，字段为 `name`、`type`、`modified_ms`（修改时间，Unix 毫秒），文件另有 `size` |
 | `SftpMkdir(path, name)` / `SftpRename(path, newName)` / `SftpDelete(path)` | 创建目录、同目录重命名、递归删除 |
 | `SftpCopy(path, dest, filesJson)` / `SftpMove(path, dest, filesJson)` | 服务器端复制或移动，第三个参数是名称字符串数组的 JSON |
 | `SftpUpload(remote, local)` / `SftpDownload(remote, localDir)` | 同步等待完成。旧下载接口会自动追加远程文件名，旧接口可能覆盖已有文件 |

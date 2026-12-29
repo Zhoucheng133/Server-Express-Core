@@ -36,9 +36,10 @@ type TransferProgress struct {
 }
 
 type FileInfo struct {
-	FileType string  `json:"type"`
-	Name     string  `json:"name"`
-	Size     *uint64 `json:"size,omitempty"`
+	ModifiedMS int64   `json:"modified_ms"`
+	FileType   string  `json:"type"`
+	Name       string  `json:"name"`
+	Size       *uint64 `json:"size,omitempty"`
 }
 
 var (
@@ -213,9 +214,10 @@ func SftpList(path *C.char) *C.char {
 			size = &s
 		}
 		fileInfos = append(fileInfos, FileInfo{
-			FileType: fType,
-			Name:     name,
-			Size:     size,
+			FileType:   fType,
+			ModifiedMS: entry.ModTime().UnixMilli(),
+			Name:       name,
+			Size:       size,
 		})
 	}
 
