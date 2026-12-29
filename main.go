@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -46,11 +45,15 @@ var (
 	globalSftpMutex sync.Mutex
 	globalSftpConn  *SftpConnection
 
-	progressMutex    sync.Mutex
-	transferProgress = TransferProgress{}
-
-	cancelFlag atomic.Bool
+	outgoing, incoming transferChannel
 )
+
+type transferChannel struct {
+	legacyLock       sync.Mutex
+	progressMutex    sync.Mutex
+	transferProgress TransferProgress
+	cancelFlag       atomic.Bool
+}
 
 func returnString(s string) *C.char {
 	return C.CString(s)
@@ -65,56 +68,66 @@ func returnErr(format string, args ...interface{}) *C.char {
 	return returnString("ERR: " + msg)
 }
 
-func startTransfer(totalBytes uint64) {
-	progressMutex.Lock()
-	defer progressMutex.Unlock()
-	transferProgress = TransferProgress{
+func (ch *transferChannel) startTransfer(totalBytes uint64) {
+	ch.progressMutex.Lock()
+	defer ch.progressMutex.Unlock()
+	ch.transferProgress = TransferProgress{
 		Active:     true,
 		TotalBytes: totalBytes,
 	}
 }
 
-func finishTransfer() {
-	progressMutex.Lock()
-	defer progressMutex.Unlock()
-	transferProgress.Active = false
+func (ch *transferChannel) finishTransfer() {
+	ch.progressMutex.Lock()
+	defer ch.progressMutex.Unlock()
+	ch.transferProgress.Active = false
 }
 
-func startFile(path string, totalBytes uint64) {
-	progressMutex.Lock()
-	defer progressMutex.Unlock()
-	transferProgress.CurrentFile = path
-	transferProgress.CurrentFileTotalBytes = totalBytes
-	transferProgress.CurrentFileBytes = 0
+func (ch *transferChannel) startFile(path string, totalBytes uint64) {
+	ch.progressMutex.Lock()
+	defer ch.progressMutex.Unlock()
+	ch.transferProgress.CurrentFile = path
+	ch.transferProgress.CurrentFileTotalBytes = totalBytes
+	ch.transferProgress.CurrentFileBytes = 0
 }
 
-func addTransferred(bytes uint64) {
-	progressMutex.Lock()
-	defer progressMutex.Unlock()
-	transferProgress.TransferredBytes += bytes
-	transferProgress.CurrentFileBytes += bytes
+func (ch *transferChannel) addTransferred(bytes uint64) {
+	ch.progressMutex.Lock()
+	defer ch.progressMutex.Unlock()
+	ch.transferProgress.TransferredBytes += bytes
+	ch.transferProgress.CurrentFileBytes += bytes
 }
 
-func isCancelled() bool {
-	return cancelFlag.Load()
+func (ch *transferChannel) isCancelled() bool {
+	return ch.cancelFlag.Load()
 }
 
-func resetCancel() {
-	cancelFlag.Store(false)
+func (ch *transferChannel) resetCancel() {
+	ch.cancelFlag.Store(false)
 }
 
 //export SftpCancel
 func SftpCancel() *C.char {
-	cancelFlag.Store(true)
+	outgoing.cancelFlag.Store(true)
+	return returnOk()
+}
+
+//export SftpCancelDownload
+func SftpCancelDownload() *C.char {
+	incoming.cancelFlag.Store(true)
 	return returnOk()
 }
 
 //export SftpTransferProgress
-func SftpTransferProgress() *C.char {
-	progressMutex.Lock()
-	p := transferProgress
-	progressMutex.Unlock()
+func SftpTransferProgress() *C.char { return outgoing.progressJSON() }
 
+//export SftpDownloadProgress
+func SftpDownloadProgress() *C.char { return incoming.progressJSON() }
+
+func (ch *transferChannel) progressJSON() *C.char {
+	ch.progressMutex.Lock()
+	p := ch.transferProgress
+	ch.progressMutex.Unlock()
 	data, err := json.Marshal(p)
 	if err != nil {
 		return returnErr("Progress serialization failed: %v", err)
@@ -158,12 +171,7 @@ func SSHLogin(url, port, username, password *C.char) *C.char {
 	globalSftpMutex.Lock()
 	defer globalSftpMutex.Unlock()
 	if globalSftpConn != nil {
-		if globalSftpConn.sftpCli != nil {
-			globalSftpConn.sftpCli.Close()
-		}
-		if globalSftpConn.client != nil {
-			globalSftpConn.client.Close()
-		}
+		globalSftpConn.close()
 	}
 	globalSftpConn = &SftpConnection{
 		client:  client,
@@ -218,146 +226,32 @@ func SftpList(path *C.char) *C.char {
 	return returnString(string(data))
 }
 
-func remoteSizeRecursive(sftpCli *sftp.Client, path string) (uint64, error) {
-	info, err := sftpCli.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	if !info.IsDir() {
-		return uint64(info.Size()), nil
-	}
-
-	entries, err := sftpCli.ReadDir(path)
-	if err != nil {
-		return 0, err
-	}
-
-	var total uint64 = 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "." || name == ".." {
-			continue
-		}
-		childPath := filepath.ToSlash(filepath.Join(path, name))
-		sz, err := remoteSizeRecursive(sftpCli, childPath)
-		if err != nil {
-			return 0, err
-		}
-		total += sz
-	}
-	return total, nil
-}
-
-func downloadRecursive(sftpCli *sftp.Client, remotePath, localPath string) error {
-	if isCancelled() {
-		return fmt.Errorf("Cancelled")
-	}
-
-	info, err := sftpCli.Stat(remotePath)
-	if err != nil {
-		return err
-	}
-
-	if info.IsDir() {
-		if err := os.MkdirAll(localPath, 0755); err != nil {
-			return err
-		}
-		entries, err := sftpCli.ReadDir(remotePath)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == "." || name == ".." {
-				continue
-			}
-			childRemote := filepath.ToSlash(filepath.Join(remotePath, name))
-			childLocal := filepath.Join(localPath, name)
-			if err := downloadRecursive(sftpCli, childRemote, childLocal); err != nil {
-				return err
-			}
-		}
-	} else {
-		if parent := filepath.Dir(localPath); parent != "" {
-			if err := os.MkdirAll(parent, 0755); err != nil {
-				return err
-			}
-		}
-
-		fileSize := uint64(info.Size())
-		startFile(remotePath, fileSize)
-
-		rFile, err := sftpCli.Open(remotePath)
-		if err != nil {
-			return err
-		}
-		defer rFile.Close()
-
-		lFile, err := os.Create(localPath)
-		if err != nil {
-			return err
-		}
-		defer lFile.Close()
-
-		buf := make([]byte, 512*1024)
-		for {
-			if isCancelled() {
-				return fmt.Errorf("Cancelled")
-			}
-			n, err := rFile.Read(buf)
-			if n > 0 {
-				if _, werr := lFile.Write(buf[:n]); werr != nil {
-					return werr
-				}
-				addTransferred(uint64(n))
-			}
-			if err != nil {
-				if err == io.EOF {
-					break
-				}
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 //export SftpDownload
-func SftpDownload(path, local *C.char) *C.char {
-	remotePathStr := normalizePath(C.GoString(path))
-	localBaseStr := C.GoString(local)
+func SftpDownload(remote, local *C.char) *C.char {
+	src := normalizePath(C.GoString(remote))
+	name := filepath.Base(src)
+	if !filepath.IsLocal(name) || name == "." {
+		return returnErr("Invalid remote path")
+	}
+	return legacyTransfer(&incoming, transferRequest{"download", filepath.Join(C.GoString(local), name), src})
+}
 
+func legacyTransfer(ch *transferChannel, r transferRequest) *C.char {
+	if !ch.legacyLock.TryLock() {
+		return returnErr("Legacy transfer busy")
+	}
+	defer ch.legacyLock.Unlock()
+	ch.resetCancel()
 	globalSftpMutex.Lock()
 	conn := globalSftpConn
 	globalSftpMutex.Unlock()
-
 	if conn == nil || conn.sftpCli == nil {
 		return returnErr("Not connected")
 	}
-
-	baseName := filepath.Base(remotePathStr)
-	if baseName == "" || baseName == "." || baseName == "/" {
-		return returnErr("Invalid remote path")
-	}
-	targetLocal := filepath.Join(localBaseStr, baseName)
-
-	total, err := remoteSizeRecursive(conn.sftpCli, remotePathStr)
-	if err != nil {
+	engine := transferEngine{conn.sftpCli, ch, true}
+	defer ch.finishTransfer()
+	if err := engine.run(r); err != nil && err != errCancelled {
 		return returnErr("%v", err)
-	}
-
-	reset_cancel_func := func() { resetCancel() }
-	reset_cancel_func()
-
-	startTransfer(total)
-	dlErr := downloadRecursive(conn.sftpCli, remotePathStr, targetLocal)
-	finishTransfer()
-
-	if dlErr != nil {
-		if dlErr.Error() == "Cancelled" {
-			return returnOk()
-		}
-		return returnErr("%v", dlErr)
 	}
 	return returnOk()
 }
@@ -382,138 +276,9 @@ func ensureRemoteDir(sftpCli *sftp.Client, remoteDir string) error {
 	return nil
 }
 
-func remoteJoin(base string, name string) string {
-	base = normalizePath(base)
-	return strings.TrimRight(base, "/") + "/" + name
-}
-
-func localSizeRecursive(path string) (uint64, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, err
-	}
-	if !info.IsDir() {
-		return uint64(info.Size()), nil
-	}
-
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return 0, err
-	}
-
-	var total uint64 = 0
-	for _, entry := range entries {
-		p := filepath.Join(path, entry.Name())
-		sz, err := localSizeRecursive(p)
-		if err != nil {
-			return 0, err
-		}
-		total += sz
-	}
-	return total, nil
-}
-
-func uploadRecursive(sftpCli *sftp.Client, localPath, remotePath string) error {
-	if isCancelled() {
-		return fmt.Errorf("Cancelled")
-	}
-
-	info, err := os.Stat(localPath)
-	if err != nil {
-		return err
-	}
-
-	if info.IsDir() {
-		if err := ensureRemoteDir(sftpCli, remotePath); err != nil {
-			return err
-		}
-		entries, err := os.ReadDir(localPath)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			childLocal := filepath.Join(localPath, entry.Name())
-			childRemote := remoteJoin(remotePath, entry.Name())
-			if err := uploadRecursive(sftpCli, childLocal, childRemote); err != nil {
-				return err
-			}
-		}
-	} else {
-		parent := filepath.ToSlash(filepath.Dir(remotePath))
-		if parent != "" && parent != "." {
-			_ = ensureRemoteDir(sftpCli, parent)
-		}
-
-		fileSize := uint64(info.Size())
-		startFile(localPath, fileSize)
-
-		lFile, err := os.Open(localPath)
-		if err != nil {
-			return err
-		}
-		defer lFile.Close()
-
-		rFile, err := sftpCli.Create(remotePath)
-		if err != nil {
-			return err
-		}
-		defer rFile.Close()
-
-		buf := make([]byte, 512*1024)
-		for {
-			if isCancelled() {
-				return fmt.Errorf("Cancelled")
-			}
-			n, err := lFile.Read(buf)
-			if n > 0 {
-				if _, werr := rFile.Write(buf[:n]); werr != nil {
-					return werr
-				}
-				addTransferred(uint64(n))
-			}
-			if err != nil {
-				if err == io.EOF {
-					break
-				}
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 //export SftpUpload
-func SftpUpload(path, local *C.char) *C.char {
-	remoteBaseStr := normalizePath(C.GoString(path))
-	localPathStr := C.GoString(local)
-
-	globalSftpMutex.Lock()
-	conn := globalSftpConn
-	globalSftpMutex.Unlock()
-
-	if conn == nil || conn.sftpCli == nil {
-		return returnErr("Not connected")
-	}
-
-	remoteBaseStr = strings.ReplaceAll(remoteBaseStr, "\\", "/")
-
-	total, err := localSizeRecursive(localPathStr)
-	if err != nil {
-		return returnErr("%v", err)
-	}
-
-	resetCancel()
-	startTransfer(total)
-	upErr := uploadRecursive(conn.sftpCli, localPathStr, remoteBaseStr)
-	finishTransfer()
-
-	if upErr != nil {
-		if upErr.Error() == "Cancelled" {
-			return returnOk()
-		}
-		return returnErr("%v", upErr)
-	}
-	return returnOk()
+func SftpUpload(remote, local *C.char) *C.char {
+	return legacyTransfer(&outgoing, transferRequest{"upload", C.GoString(local), normalizePath(C.GoString(remote))})
 }
 
 func sftpRmRf(sftpCli *sftp.Client, path string) error {
@@ -648,7 +413,7 @@ func sftpGetTotalSize(sftpCli *sftp.Client, path string) (uint64, error) {
 }
 
 func sftpCopyRecursive(sftpCli *sftp.Client, src, dest string) error {
-	if isCancelled() {
+	if outgoing.isCancelled() {
 		return fmt.Errorf("Cancelled")
 	}
 
@@ -664,7 +429,7 @@ func sftpCopyRecursive(sftpCli *sftp.Client, src, dest string) error {
 			return err
 		}
 		for _, entry := range entries {
-			if isCancelled() {
+			if outgoing.isCancelled() {
 				return fmt.Errorf("Cancelled")
 			}
 			name := entry.Name()
@@ -683,7 +448,7 @@ func sftpCopyRecursive(sftpCli *sftp.Client, src, dest string) error {
 		}
 
 		fileSize := uint64(info.Size())
-		startFile(src, fileSize)
+		outgoing.startFile(src, fileSize)
 
 		srcFile, err := sftpCli.Open(src)
 		if err != nil {
@@ -699,7 +464,7 @@ func sftpCopyRecursive(sftpCli *sftp.Client, src, dest string) error {
 
 		buf := make([]byte, 512*1024)
 		for {
-			if isCancelled() {
+			if outgoing.isCancelled() {
 				return fmt.Errorf("Cancelled")
 			}
 			n, err := srcFile.Read(buf)
@@ -707,7 +472,7 @@ func sftpCopyRecursive(sftpCli *sftp.Client, src, dest string) error {
 				if _, werr := destFile.Write(buf[:n]); werr != nil {
 					return werr
 				}
-				addTransferred(uint64(n))
+				outgoing.addTransferred(uint64(n))
 			}
 			if err != nil {
 				if err == io.EOF {
@@ -731,7 +496,11 @@ func SftpCopy(path, dest, filesJson *C.char) *C.char {
 		return returnErr("Invalid files json: %v", err)
 	}
 
-	resetCancel()
+	if !outgoing.legacyLock.TryLock() {
+		return returnErr("Legacy transfer busy")
+	}
+	defer outgoing.legacyLock.Unlock()
+	outgoing.resetCancel()
 
 	globalSftpMutex.Lock()
 	conn := globalSftpConn
@@ -754,11 +523,11 @@ func SftpCopy(path, dest, filesJson *C.char) *C.char {
 		totalBytes += sz
 	}
 
-	startTransfer(totalBytes)
+	outgoing.startTransfer(totalBytes)
 
 	var copyErr error = nil
 	for _, file := range files {
-		if isCancelled() {
+		if outgoing.isCancelled() {
 			copyErr = fmt.Errorf("Cancelled")
 			break
 		}
@@ -770,7 +539,7 @@ func SftpCopy(path, dest, filesJson *C.char) *C.char {
 		}
 	}
 
-	finishTransfer()
+	outgoing.finishTransfer()
 
 	if copyErr != nil {
 		if copyErr.Error() == "Cancelled" {
@@ -779,7 +548,7 @@ func SftpCopy(path, dest, filesJson *C.char) *C.char {
 		return returnErr("%v", copyErr)
 	}
 
-	if isCancelled() {
+	if outgoing.isCancelled() {
 		return returnErr("Cancelled")
 	}
 	return returnOk()
@@ -796,7 +565,11 @@ func SftpMove(path, dest, filesJson *C.char) *C.char {
 		return returnErr("Invalid files json: %v", err)
 	}
 
-	resetCancel()
+	if !outgoing.legacyLock.TryLock() {
+		return returnErr("Legacy transfer busy")
+	}
+	defer outgoing.legacyLock.Unlock()
+	outgoing.resetCancel()
 
 	globalSftpMutex.Lock()
 	conn := globalSftpConn
@@ -819,11 +592,11 @@ func SftpMove(path, dest, filesJson *C.char) *C.char {
 		totalBytes += sz
 	}
 
-	startTransfer(totalBytes)
+	outgoing.startTransfer(totalBytes)
 
 	var moveErr error = nil
 	for _, file := range files {
-		if isCancelled() {
+		if outgoing.isCancelled() {
 			moveErr = fmt.Errorf("Cancelled")
 			break
 		}
@@ -842,12 +615,12 @@ func SftpMove(path, dest, filesJson *C.char) *C.char {
 			}
 		} else {
 			if sz, err := sftpGetTotalSize(conn.sftpCli, destPath); err == nil {
-				addTransferred(sz)
+				outgoing.addTransferred(sz)
 			}
 		}
 	}
 
-	finishTransfer()
+	outgoing.finishTransfer()
 
 	if moveErr != nil {
 		if moveErr.Error() == "Cancelled" {
@@ -856,10 +629,21 @@ func SftpMove(path, dest, filesJson *C.char) *C.char {
 		return returnErr("%v", moveErr)
 	}
 
-	if isCancelled() {
+	if outgoing.isCancelled() {
 		return returnErr("Cancelled")
 	}
 	return returnOk()
+}
+
+func (conn *SftpConnection) close() {
+	tasks.cancelConnection(conn)
+	// Closing the transport first releases pending SFTP calls.
+	if conn.client != nil {
+		conn.client.Close()
+	}
+	if conn.sftpCli != nil {
+		conn.sftpCli.Close()
+	}
 }
 
 //export Disconnect
@@ -868,12 +652,7 @@ func Disconnect() *C.char {
 	defer globalSftpMutex.Unlock()
 
 	if globalSftpConn != nil {
-		if globalSftpConn.sftpCli != nil {
-			globalSftpConn.sftpCli.Close()
-		}
-		if globalSftpConn.client != nil {
-			globalSftpConn.client.Close()
-		}
+		globalSftpConn.close()
 		globalSftpConn = nil
 	}
 	return returnOk()
